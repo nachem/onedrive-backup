@@ -46,7 +46,14 @@ Configuration files are located in the `config/` directory:
 
 ## AWS Deployment
 
-For AWS deployment, you can use the provided `aws-deploy.md` for step-by-step instructions. The app supports running as an ECS task, Lambda, or other AWS compute services. When using AWS, credentials can be provided via IAM roles, environment variables, or the optional `credentials.yaml` file.
+The deployed scheduled backup runs on **AWS ECS Fargate Spot**, not the local
+runner. See the [AWS deployment and operations guide](aws-deploy.md#operating-the-existing-aws-backup)
+for resource discovery, task status, CloudWatch logs, and stuck-job recovery.
+The generic resource names in the setup examples are not necessarily the names
+in the existing deployment.
+
+When using AWS, credentials can be provided via IAM roles, environment variables,
+or the optional `credentials.yaml` file.
 
 ## Quick Start
 

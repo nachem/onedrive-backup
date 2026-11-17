@@ -26,7 +26,8 @@ times = 0
 class FileQueueManager:
     """Thread-safe manager for file download/upload queue."""
     
-    def __init__(self, max_workers: int = 5):
+    def __init__(self, max_workers: int = 5,
+                 failed_files: Optional[List[Dict[str, str]]] = None):
         """Initialize queue manager.
         
         Args:
@@ -43,6 +44,11 @@ class FileQueueManager:
         self.files_skipped = 0
         self.bytes_transferred = 0
         self.errors = []
+        self.failed_files = {
+            item['id']: item.copy() for item in (failed_files or [])
+        }
+        self.failed_this_run = set()
+        self.checkpoint_safe = True
     
     def add_file(self, file_info: Dict[str, Any], timeout: Optional[float] = None) -> bool:
         """Add file to processing queue. Blocks if queue is full.
@@ -95,7 +101,8 @@ class FileQueueManager:
         self.file_queue.task_done()
     
     def update_stats(self, uploaded: bool = False, skipped: bool = False, 
-                    bytes_transferred: int = 0, error: Optional[str] = None):
+                    bytes_transferred: int = 0, error: Optional[str] = None,
+                    file_info: Optional[Dict[str, Any]] = None):
         """Update statistics (thread-safe).
         
         Args:
@@ -104,15 +111,30 @@ class FileQueueManager:
             bytes_transferred: Bytes transferred
             error: Error message if any
         """
-        # with self.results_lock:
-        self.files_processed += 1
-        if uploaded:
-            self.files_uploaded += 1
-            self.bytes_transferred += bytes_transferred
-        if skipped:
-            self.files_skipped += 1
-        if error:
-            self.errors.append(error)
+        with self.results_lock:
+            self.files_processed += 1
+            if uploaded:
+                self.files_uploaded += 1
+                self.bytes_transferred += bytes_transferred
+            if skipped:
+                self.files_skipped += 1
+            file_id = file_info.get('id') if file_info else None
+            if error:
+                self.errors.append(error)
+                path = file_info.get('path', file_info.get('name', '')) if file_info else ''
+                path_prefix = file_info.get('path_prefix', '') if file_info else ''
+                if (isinstance(file_id, str) and file_id
+                        and isinstance(path, str) and path
+                        and isinstance(path_prefix, str)):
+                    self.failed_files[file_id] = {
+                        'id': file_id, 'path': path, 'path_prefix': path_prefix,
+                    }
+                    self.failed_this_run.add(file_id)
+                else:
+                    self.checkpoint_safe = False
+                    logger.error("Cannot advance checkpoint: failure has no retryable file identity")
+            elif (uploaded or skipped) and file_id not in self.failed_this_run:
+                self.failed_files.pop(file_id, None)
     
     def get_stats(self) -> Dict[str, Any]:
         """Get current statistics (thread-safe).
@@ -126,7 +148,9 @@ class FileQueueManager:
                 'files_uploaded': self.files_uploaded,
                 'files_skipped': self.files_skipped,
                 'bytes_transferred': self.bytes_transferred,
-                'errors': self.errors.copy()
+                'errors': self.errors.copy(),
+                'failed_files': list(self.failed_files.values()),
+                'checkpoint_safe': self.checkpoint_safe,
             }
     
     def stop(self):
@@ -216,8 +240,8 @@ class BackupManager:
             )
             logger.info("Azure authentication initialized")
     
-    def _get_delta_token(self, source_name: str, user_id: str, destination_config) -> Optional[Dict[str, str]]:
-        """Get delta token and last backup time for a specific user from S3 metadata.
+    def _get_delta_token(self, source_name: str, user_id: str, destination_config) -> Optional[Dict[str, Any]]:
+        """Get a delta checkpoint and its pending file retries from S3 metadata.
         
         Args:
             source_name: Name of the source
@@ -225,13 +249,13 @@ class BackupManager:
             destination_config: Destination configuration
             
         Returns:
-            Dictionary with 'delta_token' and 'last_backup_time', or None if no previous delta
+            Checkpoint metadata, or None if no previous delta
         """
+        if destination_config.type != 'aws_s3':
+            return None
+
+        s3_client = self.aws_auth.get_s3_client()
         try:
-            if destination_config.type != 'aws_s3':
-                return None
-            
-            s3_client = self.aws_auth.get_s3_client()
             prefix = getattr(destination_config, 'prefix', '')
             # Store delta token per user
             token_key = f"{prefix}.backup-metadata/{source_name}_delta_tokens/{user_id}.json".lstrip('/')
@@ -246,6 +270,17 @@ class BackupManager:
             metadata = json.loads(response['Body'].read().decode('utf-8'))
             delta_token = metadata.get('delta_token')
             last_backup_time = metadata.get('last_backup_time')
+            failed_files = metadata.get('failed_files', [])
+            if not isinstance(delta_token, str) or not delta_token:
+                raise ValueError("Stored checkpoint has no valid delta token")
+            if not isinstance(failed_files, list) or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get('id'), str) or not item['id']
+                or not isinstance(item.get('path'), str) or not item['path']
+                or not isinstance(item.get('path_prefix'), str)
+                for item in failed_files
+            ):
+                raise ValueError("Stored checkpoint has invalid failed-file retries")
             
             if delta_token:
                 logger.info(f"✅ Found delta token for user {user_id}")
@@ -253,24 +288,30 @@ class BackupManager:
                     logger.info(f"   Last backup: {last_backup_time}")
                 return {
                     'delta_token': delta_token,
-                    'last_backup_time': last_backup_time
+                    'last_backup_time': last_backup_time,
+                    'failed_files': failed_files,
                 }
             
         except s3_client.exceptions.NoSuchKey:
             logger.info(f"No delta token found for user {user_id} - will perform initial delta sync")
         except Exception as e:
-            logger.warning(f"Error reading delta token: {e} - will perform initial delta sync")
+            logger.error(f"Error reading delta checkpoint and pending retries: {e}")
+            raise
         
         return None
     
-    def _save_delta_token(self, source_name: str, user_id: str, delta_token: str, destination_config):
-        """Save delta token and timestamp for a specific user to S3 metadata.
+    def _save_delta_token(self, source_name: str, user_id: str, delta_token: str,
+                          destination_config, backup_timestamp: Optional[str] = None,
+                          failed_files: Optional[List[Dict[str, str]]] = None):
+        """Atomically save a delta checkpoint together with pending file retries.
         
         Args:
             source_name: Name of the source
             user_id: User ID
             delta_token: Delta token URL to save
             destination_config: Destination configuration
+            backup_timestamp: Start of the completed delta enumeration
+            failed_files: File identities still requiring upload
         """
         try:
             if destination_config.type != 'aws_s3':
@@ -285,8 +326,9 @@ class BackupManager:
             metadata = {
                 'user_id': user_id,
                 'delta_token': delta_token,
-                'last_backup_time': current_time,  # Save timestamp for fallback
-                'last_updated': current_time
+                'last_backup_time': backup_timestamp or current_time,
+                'last_updated': current_time,
+                'failed_files': failed_files or [],
             }
             
             s3_client.put_object(
@@ -300,6 +342,7 @@ class BackupManager:
             
         except Exception as e:
             logger.error(f"Failed to save delta token: {e}")
+            raise
     
     def _get_last_backup_timestamp(self, source_name: str, destination_config) -> Optional[str]:
         """Get last successful backup timestamp from destination metadata.
@@ -495,7 +538,7 @@ class BackupManager:
                 results['bytes_transferred'] += source_results.get('bytes_transferred', 0)
                 results['errors'].extend(source_results.get('errors', []))
             
-            results['status'] = 'completed'
+            results['status'] = 'failed' if results['errors'] else 'completed'
             
         except Exception as e:
             logger.error(f"Backup job {job_config.name} failed: {e}")
@@ -549,7 +592,7 @@ class BackupManager:
             results['duration'] = (datetime.now() - source_start_time).total_seconds()
             
             # Save backup completion timestamp (only if files were uploaded and no dry-run)
-            if results['files_uploaded'] > 0 and not getattr(job_config, 'dry_run', False):
+            if results['files_uploaded'] > 0 and not results['errors'] and not getattr(job_config, 'dry_run', False):
                 self._save_backup_timestamp(source_config.name, destination_config, results)
             
         except Exception as e:
@@ -576,7 +619,7 @@ class BackupManager:
             
             if file_info is None:
                 logger.info(f"Worker {worker_id} timed out waiting for file, checking again...")
-                break
+                continue
             
             # Check for sentinel value signaling end of queue
             if file_info is _SENTINEL:
@@ -591,13 +634,15 @@ class BackupManager:
                 # Check if file already exists in S3 with same modification time
                 if self._check_s3_file_exists(destination_config, file_path, modified_time):
                     # logger.info(f"⏭️ [Worker {worker_id}] Skipping (already backed up): {file_path}")
-                    queue_manager.update_stats(skipped=True)
+                    queue_manager.update_stats(skipped=True, file_info=file_info)
                     continue
                 
                 # For dry run
                 if getattr(job_config, 'dry_run', False):
                     logger.info(f"[DRY RUN] [Worker {worker_id}] Would upload: {file_path} ({file_size:,} bytes)")
-                    queue_manager.update_stats(uploaded=True, bytes_transferred=file_size)
+                    queue_manager.update_stats(
+                        uploaded=True, bytes_transferred=file_size, file_info=file_info,
+                    )
                     continue
                 
                 # Download and upload file
@@ -606,7 +651,7 @@ class BackupManager:
                 if not download_url:
                     error_msg = f"No download URL for {file_path}"
                     logger.error(f"[Worker {worker_id}] {error_msg}")
-                    queue_manager.update_stats(error=error_msg)
+                    queue_manager.update_stats(error=error_msg, file_info=file_info)
                     continue
                 
                 logger.info(f"[Worker {worker_id}] Uploading: {file_path} ({file_size:,} bytes)")
@@ -614,17 +659,19 @@ class BackupManager:
                 upload_result = self._stream_upload_file(file_info, download_url, destination_config)
                 
                 if upload_result.get('success', False):
-                    queue_manager.update_stats(uploaded=True, bytes_transferred=file_size)
+                    queue_manager.update_stats(
+                        uploaded=True, bytes_transferred=file_size, file_info=file_info,
+                    )
                     logger.info(f"✅ [Worker {worker_id}] Uploaded: {file_path}")
                 else:
                     error_msg = f"Upload failed for {file_path}: {upload_result.get('error')}"
                     logger.error(f"[Worker {worker_id}] {error_msg}")
-                    queue_manager.update_stats(error=error_msg)
+                    queue_manager.update_stats(error=error_msg, file_info=file_info)
                 
             except Exception as e:
                 error_msg = f"Error processing file {file_info.get('name', 'unknown')}: {str(e)}"
                 logger.error(f"[Worker {worker_id}] {error_msg}")
-                queue_manager.update_stats(error=error_msg)
+                queue_manager.update_stats(error=error_msg, file_info=file_info)
         
         logger.debug(f"Worker {worker_id} stopped")
     
@@ -664,6 +711,7 @@ class BackupManager:
             try:
                 item_id = item_info['id']
                 item_name = item_info['name']
+                backup_timestamp = datetime.utcnow().isoformat() + 'Z'
                 
                 logger.info(f"Processing: {item_name}")
                 logger.info(f"Using {self.max_parallel_workers} parallel workers")
@@ -672,9 +720,15 @@ class BackupManager:
                 delta_info = self._get_delta_token(source_config.name, item_id, destination_config)
                 delta_token_url = delta_info.get('delta_token') if delta_info else None
                 fallback_timestamp = delta_info.get('last_backup_time') if delta_info else None
+                pending = {
+                    item['id']: item for item in (delta_info or {}).get('failed_files', [])
+                }
                 
                 # Create queue manager for this item
-                queue_manager = FileQueueManager(max_workers=self.max_parallel_workers)
+                queue_manager = FileQueueManager(
+                    max_workers=self.max_parallel_workers,
+                    failed_files=list(pending.values()),
+                )
                 
                 # Track final delta token
                 final_delta_token = None
@@ -694,25 +748,44 @@ class BackupManager:
                     ]
                     logger.info(f"Started {self.max_parallel_workers} worker threads for {item_name}")
                     
-                    # Producer: Stream files from Delta API and add to queue
-                    for file_info in stream_files_func(item_info, headers, delta_token_url, fallback_timestamp):
-                        # Capture final delta token (arrives only at the very end)
-                        if isinstance(file_info, dict) and file_info.get('_delta_token'):
-                            final_delta_token = file_info['_delta_token']
-                            continue
+                    try:
+                        # Producer: Stream files from Delta API and add to queue
+                        for file_info in stream_files_func(item_info, headers, delta_token_url, fallback_timestamp):
+                            # Capture final delta token (arrives only at the very end)
+                            if isinstance(file_info, dict) and file_info.get('_delta_token'):
+                                final_delta_token = file_info['_delta_token']
+                                continue
+
+                            # Add file to queue
+                            if not queue_manager.add_file(file_info):
+                                raise RuntimeError("Unable to enqueue a changed file")
+                            pending.pop(file_info.get('id'), None)
+
+                        if not final_delta_token:
+                            raise RuntimeError("Delta enumeration did not return a checkpoint")
+
+                        for failed_file in pending.values():
+                            try:
+                                file_info = self._get_failed_file(
+                                    item_info, source_config, failed_file,
+                                )
+                                if file_info is None:
+                                    queue_manager.update_stats(
+                                        skipped=True, file_info=failed_file,
+                                    )
+                                elif not queue_manager.add_file(file_info):
+                                    raise RuntimeError("Unable to enqueue a pending file retry")
+                            except Exception as e:
+                                error_msg = f"Failed to refresh pending file {failed_file['path']}: {e}"
+                                logger.error(error_msg)
+                                queue_manager.update_stats(
+                                    error=error_msg, file_info=failed_file,
+                                )
                         
-                        # Add file to queue
-                        queue_manager.add_file(file_info)
-                    
-                    # Save final delta token if we have one
-                    if final_delta_token and not getattr(job_config, 'dry_run', False):
-                        self._save_delta_token(source_config.name, item_id, final_delta_token, destination_config)
-                        logger.info(f"✅ Delta token saved (incremental sync will resume from this point)")
-                    
-                    logger.info(f"Producer finished adding files for {item_name}")
-                    # Producer finished - signal workers that no more files are coming
-                    logger.debug(f"Producer finished for {item_name}, sending sentinel values")
-                    queue_manager.signal_done()
+                        logger.info(f"Producer finished adding files for {item_name}")
+                    finally:
+                        # Idle workers need a sentinel even if scanning fails.
+                        queue_manager.signal_done()
                     
                     # Wait for all workers to complete
                     for future in as_completed(worker_futures):
@@ -720,6 +793,7 @@ class BackupManager:
                             future.result()
                         except Exception as e:
                             logger.error(f"Worker thread error: {e}")
+                            queue_manager.update_stats(error=f"Worker thread error: {e}")
                 
                 # Aggregate results from queue manager
                 item_stats = queue_manager.get_stats()
@@ -728,6 +802,18 @@ class BackupManager:
                 results['files_skipped'] += item_stats['files_skipped']
                 results['bytes_transferred'] += item_stats['bytes_transferred']
                 results['errors'].extend(item_stats['errors'])
+
+                if final_delta_token and item_stats['checkpoint_safe'] and not getattr(job_config, 'dry_run', False):
+                    self._save_delta_token(
+                        source_config.name, item_id, final_delta_token, destination_config,
+                        backup_timestamp=backup_timestamp,
+                        failed_files=item_stats['failed_files'],
+                    )
+                    logger.info(f"✅ Delta token saved (incremental sync will resume from this point)")
+                    if item_stats['failed_files']:
+                        logger.warning(
+                            f"Checkpoint includes {len(item_stats['failed_files'])} failed files pending retry"
+                        )
                 
                 logger.info(f"Completed {item_name}: {item_stats['files_uploaded']} uploaded, "
                            f"{item_stats['files_skipped']} skipped, {item_stats['files_processed']} total")
@@ -738,6 +824,35 @@ class BackupManager:
                 logger.error(error_msg)
         
         return results
+
+    def _get_failed_file(self, item_info, source_config, failed_file):
+        """Refresh a pending file by ID; never reuse an expired download URL."""
+        import requests
+        from urllib.parse import quote
+
+        resource_type = 'drives' if source_config.type == 'sharepoint' else 'users'
+        resource_root = f"https://graph.microsoft.com/v1.0/{resource_type}/{item_info['id']}"
+        if resource_type == 'users':
+            resource_root += '/drive'
+        endpoint = resource_root + '/items/' + quote(failed_file['id'], safe='')
+        headers = {'Authorization': f'Bearer {self.microsoft_auth.get_access_token()}'}
+        response = requests.get(endpoint, headers=headers, timeout=(30, 120))
+        if response.status_code == 401:
+            headers['Authorization'] = f'Bearer {self.microsoft_auth.get_access_token(force_refresh=True)}'
+            response = requests.get(endpoint, headers=headers, timeout=(30, 120))
+        if response.status_code == 404:
+            logger.info(f"Previously failed file no longer exists: {failed_file['path']}")
+            return None
+        if response.status_code != 200:
+            raise RuntimeError(f"File metadata request failed: HTTP {response.status_code}")
+        item = response.json()
+        if 'deleted' in item:
+            logger.info(f"Previously failed file was deleted: {failed_file['path']}")
+            return None
+        if 'file' not in item:
+            raise ValueError("Pending retry no longer identifies a file")
+        logger.info(f"Retrying previously failed file: {failed_file['path']}")
+        return self._file_info_from_item(item, resource_root, failed_file['path_prefix'])
 
     def _process_onedrive_source(self, source_config, destination_config, job_config) -> Dict[str, Any]:
         """Process OneDrive personal source with parallel incremental backup support.
@@ -914,7 +1029,10 @@ class BackupManager:
                         # Add full S3 path including drive name
                         file_path = file_info.get('path', file_info.get('name', ''))
                         full_s3_path = f"{drive_name}/{file_path}"
-                        yield {**file_info, 'path': full_s3_path}
+                        yield {
+                            **file_info, 'path': full_s3_path,
+                            'path_prefix': f"{drive_name}/{file_info['path_prefix']}",
+                        }
             
             # Process all drives with shared logic
             results = self._process_items_with_delta(
@@ -943,13 +1061,6 @@ class BackupManager:
         Yields:
             File information dictionaries
         """
-        # Create fallback function for OneDrive
-        def fallback_func(modified_after):
-            return self._stream_onedrive_files_recursive(
-                user_id, headers, folder_id='root', user_prefix=user_prefix,
-                modified_after=modified_after
-            )
-        
         # Call shared implementation
         return self._stream_delta_files(
             resource_id=user_id,
@@ -958,7 +1069,6 @@ class BackupManager:
             path_prefix=user_prefix,
             delta_token=delta_token,
             fallback_timestamp=fallback_timestamp,
-            fallback_func=fallback_func
         )
     
     def _stream_sharepoint_files_delta(self, drive_id: str, headers: Dict[str, str],
@@ -976,13 +1086,6 @@ class BackupManager:
         Yields:
             File information dictionaries
         """
-        # Create fallback function for SharePoint
-        def fallback_func(modified_after):
-            return self._stream_sharepoint_files_recursive(
-                drive_id, headers, folder_id='root', path="",
-                modified_after=modified_after
-            )
-        
         # Call shared implementation
         return self._stream_delta_files(
             resource_id=drive_id,
@@ -991,18 +1094,43 @@ class BackupManager:
             path_prefix=drive_name,
             delta_token=delta_token,
             fallback_timestamp=fallback_timestamp,
-            fallback_func=fallback_func
         )
     
+    def _file_info_from_item(self, item, resource_root: str, path_prefix: str):
+        item_id = item.get('id')
+        name = item.get('name')
+        if not isinstance(item_id, str) or not item_id or not isinstance(name, str) or not name:
+            raise ValueError("File metadata is missing its ID or name")
+        parent_ref = item.get('parentReference', {})
+        parent_path = parent_ref.get('path', '').replace('/drive/root:', '').strip('/')
+        full_path = '/'.join(part for part in (path_prefix, parent_path, name) if part)
+        download_url = item.get('@microsoft.graph.downloadUrl', '')
+        if not download_url:
+            drive_id = parent_ref.get('driveId')
+            if drive_id:
+                download_url = f'https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{item_id}/content'
+            else:
+                download_url = f'{resource_root}/items/{item_id}/content'
+        return {
+            'id': item_id,
+            'name': name,
+            'path': full_path,
+            'path_prefix': path_prefix,
+            'size': item.get('size', 0),
+            'lastModifiedDateTime': item.get('lastModifiedDateTime', ''),
+            'mimeType': item.get('file', {}).get('mimeType', 'application/octet-stream'),
+            '@microsoft.graph.downloadUrl': download_url,
+        }
+
     def _stream_delta_files(self, resource_id: str, resource_type: str, headers: Dict[str, str],
                             path_prefix: str = "", delta_token: Optional[str] = None,
-                            fallback_timestamp: Optional[str] = None,
-                            fallback_func=None):
+                            fallback_timestamp: Optional[str] = None):
         """Stream files using Delta API with timestamp fallback (shared by OneDrive and SharePoint).
         
         Hybrid approach:
         1. Try delta token first (fast - only changed files)
-        2. If delta token expired (HTTP 410), fall back to recursive scan with timestamp filtering
+        2. Recover an expired token using a timestamp-based delta request
+        3. If timestamp recovery is unavailable, perform one fresh delta enumeration
         
         Args:
             resource_id: Resource ID (user_id or drive_id)
@@ -1011,7 +1139,6 @@ class BackupManager:
             path_prefix: Prefix to add to file paths
             delta_token: Delta link from previous sync (None for initial sync)
             fallback_timestamp: ISO timestamp for fallback filtering if delta token expires
-            fallback_func: Fallback function to call if delta expires
             
         Yields:
             File information dictionaries, and a final dict with '_delta_token' key containing
@@ -1019,14 +1146,21 @@ class BackupManager:
         """
         import requests
         from dateutil import parser as date_parser
+        from urllib.parse import urlencode
         
         try:
+            resource_root = f'https://graph.microsoft.com/v1.0/{resource_type}/{resource_id}'
+            if resource_type == 'users':
+                resource_root += '/drive'
+            fresh_endpoint = f'{resource_root}/root/delta'
+            recovery_mode = 'saved' if delta_token else 'full'
+
             # Use delta token if available, otherwise start fresh
             if delta_token:
                 endpoint = delta_token
                 logger.info(f"🔄 Using delta API for incremental sync ({resource_type}: {resource_id[:8]}...)")
             else:
-                endpoint = f'https://graph.microsoft.com/v1.0/{resource_type}/{resource_id}/drive/root/delta'
+                endpoint = fresh_endpoint
                 logger.info(f"📦 Using delta API for initial sync ({resource_type}: {resource_id[:8]}...)")
             
             files_found = 0
@@ -1038,7 +1172,7 @@ class BackupManager:
                     'Authorization': f'Bearer {token}',
                     'Content-Type': 'application/json'
                 }
-                response = requests.get(endpoint, headers=headers)
+                response = requests.get(endpoint, headers=headers, timeout=(30, 120))
                 
                 # Handle 429 errors by implementing exponential backoff
                 if response.status_code == 429:
@@ -1048,7 +1182,7 @@ class BackupManager:
                     for retry in range(max_retries):
                         logger.info(f"⏳ Retrying in {retry_delay} seconds...")
                         time.sleep(retry_delay)
-                        response = requests.get(endpoint, headers=headers)
+                        response = requests.get(endpoint, headers=headers, timeout=(30, 120))
                         if response.status_code == 200:
                             break
                         retry_delay *= 2  # Exponential backoff
@@ -1062,58 +1196,35 @@ class BackupManager:
                         'Authorization': f'Bearer {token}',
                         'Content-Type': 'application/json'
                     }
-                    response = requests.get(endpoint, headers=headers)
+                    response = requests.get(endpoint, headers=headers, timeout=(30, 120))
                     
-                # Handle delta token expiration
-                if response.status_code == 410:
-                    logger.warning(f"⚠️ Delta token expired for {resource_type} {resource_id[:8]}...")
-                    
-                    # Fall back to timestamp-based filtering if available
-                    if fallback_timestamp and fallback_func:
+                if response.status_code == 410 and recovery_mode == 'saved':
+                    logger.warning(f"Delta token expired for {resource_type} {resource_id[:8]}...")
+                    if fallback_timestamp:
                         try:
-                            fallback_dt = date_parser.parse(fallback_timestamp)
-                            logger.info(f"📅 Falling back to timestamp filter: files modified after {fallback_timestamp}")
-                            
-                            # Use provided fallback function with timestamp filtering
-                            for file_info in fallback_func(modified_after=fallback_dt):
-                                yield file_info
-                            
-                            # Start fresh delta sync for next time
-                            logger.info(f"🔄 Initiating fresh delta sync to get new token...")
-                            fresh_endpoint = f'https://graph.microsoft.com/v1.0/{resource_type}/{resource_id}/drive/root/delta'
-                            fresh_response = requests.get(fresh_endpoint, headers=headers)
-                            
-                            if fresh_response.status_code == 200:
-                                fresh_data = fresh_response.json()
-                                # Navigate through all pages to get the final delta link
-                                while True:
-                                    next_link = fresh_data.get('@odata.nextLink')
-                                    delta_link = fresh_data.get('@odata.deltaLink')
-                                    
-                                    if delta_link:
-                                        yield {'_delta_token': delta_link}
-                                        break
-                                    elif next_link:
-                                        fresh_response = requests.get(next_link, headers=headers)
-                                        fresh_data = fresh_response.json()
-                                    else:
-                                        break
-                            
-                            return
-                            
-                        except Exception as e:
-                            logger.error(f"Failed to use timestamp fallback: {e}")
-                            logger.info(f"📦 Starting complete fresh delta sync...")
-                            # Fall through to fresh sync below
-                    
-                    # If no fallback timestamp or it failed, start completely fresh
-                    endpoint = f'https://graph.microsoft.com/v1.0/{resource_type}/{resource_id}/drive/root/delta'
-                    logger.info(f"📦 Restarting with fresh delta sync (no fallback available)")
+                            date_parser.isoparse(fallback_timestamp)
+                        except ValueError:
+                            logger.warning("Invalid backup timestamp; performing a fresh delta enumeration")
+                        else:
+                            endpoint = fresh_endpoint + '?' + urlencode({'token': fallback_timestamp})
+                            recovery_mode = 'timestamp'
+                            logger.info(f"Recovering delta from backup timestamp {fallback_timestamp}")
+                            continue
+                    endpoint = fresh_endpoint
+                    recovery_mode = 'full'
+                    logger.info("Performing a fresh delta enumeration")
+                    continue
+                if response.status_code in (400, 410) and recovery_mode == 'timestamp':
+                    logger.warning(
+                        f"Timestamp-based delta unavailable (HTTP {response.status_code}); "
+                        "performing a fresh delta enumeration"
+                    )
+                    endpoint = fresh_endpoint
+                    recovery_mode = 'full'
                     continue
                 
-                elif response.status_code != 200:
-                    logger.error(f"Delta API error: HTTP {response.status_code}")
-                    break
+                if response.status_code != 200:
+                    raise RuntimeError(f"Delta API error: HTTP {response.status_code}")
                 
                 data = response.json()
                 items = data.get('value', [])
@@ -1132,52 +1243,7 @@ class BackupManager:
                     # Only yield files (not folders)
                     if item.get('file'):
                         files_found += 1
-                        name = item.get('name', '')
-                        item_id = item.get('id', '')
-                        
-                        # Build path from parentReference
-                        parent_ref = item.get('parentReference', {})
-                        parent_path = parent_ref.get('path', '').replace('/drive/root:', '').strip('/')
-                        
-                        if path_prefix:
-                            if parent_path:
-                                full_path = f"{path_prefix}/{parent_path}/{name}"
-                            else:
-                                full_path = f"{path_prefix}/{name}"
-                        else:
-                            if parent_path:
-                                full_path = f"{parent_path}/{name}"
-                            else:
-                                full_path = name
-                        
-                        # Get download URL - Delta API should include it, but construct if missing
-                        download_url = item.get('@microsoft.graph.downloadUrl', '')
-                        
-                        # If no download URL in delta response, construct the download endpoint
-                        # This uses the /content endpoint which returns the file content directly
-                        if not download_url and item_id:
-                            # Get driveId from parentReference
-                            parent_ref = item.get('parentReference', {})
-                            drive_id = parent_ref.get('driveId', '')
-                            
-                            if drive_id:
-                                # Construct download URL: /drives/{driveId}/items/{itemId}/content
-                                download_url = f'https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{item_id}/content'
-                            else:
-                                # Fallback: construct based on resource type
-                                download_url = f'https://graph.microsoft.com/v1.0/{resource_type}/{resource_id}/drive/items/{item_id}/content'
-                            
-                            logger.debug(f"Constructed download URL for {name}: {download_url}")
-                        
-                        yield {
-                            'id': item_id,
-                            'name': name,
-                            'path': full_path,
-                            'size': item.get('size', 0),
-                            'lastModifiedDateTime': item.get('lastModifiedDateTime', ''),
-                            'mimeType': item.get('file', {}).get('mimeType', 'application/octet-stream'),
-                            '@microsoft.graph.downloadUrl': download_url
-                        }
+                        yield self._file_info_from_item(item, resource_root, path_prefix)
                 
                 # Check for next page or delta link
                 next_link = data.get('@odata.nextLink')
@@ -1195,11 +1261,11 @@ class BackupManager:
                     yield {'_delta_token': delta_link}
                     break
                 else:
-                    # No more data
-                    break
+                    raise RuntimeError("Delta API response omitted nextLink and deltaLink")
                     
         except Exception as e:
             logger.error(f"Error in delta API streaming: {e}")
+            raise
     
     def _stream_onedrive_files_recursive(self, user_id: str, headers: Dict[str, str],
                                                folder_id: str = "root", user_prefix: str = "",
@@ -1474,9 +1540,10 @@ class BackupManager:
         """
         try:
             import base64
-            import io
+            import tempfile
 
             import requests
+            from boto3.s3.transfer import TransferConfig
             from botocore.exceptions import ClientError
 
             s3_client = self.aws_auth.get_s3_client()
@@ -1556,49 +1623,45 @@ class BackupManager:
                 encoded_path = base64.b64encode(file_path.encode('utf-8')).decode('ascii')
                 modified_time = file_info.get('lastModifiedDateTime', '') if file_info else ''
                 
-                file_content = io.BytesIO(response.content)
-                
-                # Try upload with retry on credential expiration
-                try:
-                    s3_client.upload_fileobj(
-                        Fileobj=file_content,
-                        Bucket=destination_config.bucket,
-                        Key=s3_key,
-                        ExtraArgs={
-                            'StorageClass': 'GLACIER_IR',
-                            'ContentType': content_type,
-                            'Metadata': {
-                                'original-path-encoded': encoded_path,
-                                'source': 'onedrive-backup',
-                                'encoding': 'base64-utf8',
-                                'source-modified-time': modified_time
-                            }
+                # Keep downloads off the heap; a file may exceed task memory.
+                with response, tempfile.TemporaryFile() as file_content:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        file_content.write(chunk)
+                    file_content.seek(0)
+                    transfer_config = TransferConfig(use_threads=False)
+                    extra_args = {
+                        'StorageClass': 'GLACIER_IR',
+                        'ContentType': content_type,
+                        'Metadata': {
+                            'original-path-encoded': encoded_path,
+                            'source': 'onedrive-backup',
+                            'encoding': 'base64-utf8',
+                            'source-modified-time': modified_time
                         }
-                    )
-                except ClientError as e:
-                    error_code = e.response.get('Error', {}).get('Code', '')
-                    if error_code in ['ExpiredToken', '401', 'InvalidAccessKeyId', 'SignatureDoesNotMatch']:
-                        logger.info(f"AWS credentials expired during upload, refreshing and retrying...")
-                        s3_client = self.aws_auth.refresh_credentials()
-                        # Reset file content position for retry
-                        file_content.seek(0)
+                    }
+                    try:
                         s3_client.upload_fileobj(
                             Fileobj=file_content,
                             Bucket=destination_config.bucket,
                             Key=s3_key,
-                            ExtraArgs={
-                                'ContentType': content_type,
-                                'StorageClass': 'GLACIER_IR',
-                                'Metadata': {
-                                    'original-path-encoded': encoded_path,
-                                    'source': 'onedrive-backup',
-                                    'encoding': 'base64-utf8',
-                                    'source-modified-time': modified_time
-                                }
-                            }
+                            ExtraArgs=extra_args,
+                            Config=transfer_config,
                         )
-                    else:
-                        raise
+                    except ClientError as e:
+                        error_code = e.response.get('Error', {}).get('Code', '')
+                        if error_code in ['ExpiredToken', '401', 'InvalidAccessKeyId', 'SignatureDoesNotMatch']:
+                            logger.info(f"AWS credentials expired during upload, refreshing and retrying...")
+                            s3_client = self.aws_auth.refresh_credentials()
+                            file_content.seek(0)
+                            s3_client.upload_fileobj(
+                                Fileobj=file_content,
+                                Bucket=destination_config.bucket,
+                                Key=s3_key,
+                                ExtraArgs=extra_args,
+                                Config=transfer_config,
+                            )
+                        else:
+                            raise
                 
                 return {
                     'success': True,

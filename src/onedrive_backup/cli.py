@@ -93,6 +93,8 @@ async def _run_backup_async(backup_manager: BackupManager, job_name: str, dry_ru
     
     # Display results
     _display_backup_results(results, backup_manager)
+    if any(result.get('errors') or result['status'] == 'failed' for result in results):
+        raise click.ClickException("Backup completed with errors; see the results above.")
 
 def _display_backup_results(results, backup_manager):
     """Display backup results in a nice table."""
@@ -140,7 +142,7 @@ def _display_backup_results(results, backup_manager):
         rprint(f"\n⚠️ [yellow]{summary['total_errors']} errors occurred:[/yellow]")
         for result in results:
             for error in result.get('errors', []):
-                rprint(f"   • {error}", style="red")
+                console.print(f"   • {error}", style="red", markup=False)
 
 @cli.command()
 @click.option('--config', '-c',
