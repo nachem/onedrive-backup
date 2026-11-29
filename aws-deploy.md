@@ -300,6 +300,55 @@ exception. This verifies short incremental execution, **not** a malware-free,
 complete backup. The blocked file still requires normal Microsoft 365 security
 resolution.
 
+### Daily failure email monitoring
+
+The independent monitor checks the backup once daily at **08:00
+Asia/Jerusalem**, after the backup's 02:00–06:00 flexible start window. It
+does not stop tasks, launch backups, change checkpoints, or rebuild the image.
+
+- No run logged today, an incomplete final summary, or a still-active task
+  produces a **warning**.
+- Failed jobs, error logs, failed starts, or retained nonzero task exits
+  produce an **error**, with bounded, redacted log excerpts and CloudWatch
+  links. A monitor API failure is also reported, then raised.
+- A complete, error-free summary is silent, including zero-upload runs.
+  A previous day's completion or absence of running tasks is not proof
+  that today's backup succeeded.
+
+Deploy or update the CloudFormation stack from the repository root:
+
+```powershell
+$email = Read-Host 'Alert recipient email'
+python deploy_aws_monitor.py --email $email --expected-account <account-id> --region us-east-1
+```
+
+The stack `bernoulli-backup-monitor` owns the SNS topic/subscription, a
+128 MB on-demand Python Lambda, its seven-day log group, least-privilege IAM
+roles, and `bernoulli-backup-monitor-daily`. The backup schedule is unchanged.
+One standard CloudWatch alarm also emails if the monitor itself errors or
+times out; it does not run another backup check. Its cost is subject to the
+account's shared free alarm allowance.
+The deployment embeds the standalone monitor source in CloudFormation;
+no S3 deployment bucket, NAT gateway, or new dependency is required.
+The recipient is a masked deployment parameter, never committed to source.
+**Confirm the SNS subscription email before expecting any notifications.**
+
+For read-only verification, invoke the function with `{"dry_run": true}`.
+For an explicitly labelled delivery test, use `{"test_email": true}`.
+Normal scheduled input is `{}`; successful backups never send an email.
+SNS is at-least-once delivery, so duplicate delivery remains possible.
+
+Deployment verification on 2026-11-29 confirmed the SNS subscription and
+published a labelled test email. A real one-time Scheduler invocation
+verified the Scheduler-to-Lambda permissions and was automatically deleted.
+Both that read-only check and a normal invocation reported **23 uploaded
+files, zero errors**, and sent no success notification.
+
+```powershell
+$env:PYTHONPATH = "$(Get-Location);$(Join-Path (Get-Location) 'src')"
+python -m pytest tests\test_aws_backup_monitor.py tests\test_backup_cli.py -q
+```
+
 ---
 
 ## 1. Container Registry (ECR) Setup
