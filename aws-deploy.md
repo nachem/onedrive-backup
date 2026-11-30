@@ -300,7 +300,7 @@ exception. This verifies short incremental execution, **not** a malware-free,
 complete backup. The blocked file still requires normal Microsoft 365 security
 resolution.
 
-### Daily failure email monitoring
+### Daily alerts and monthly health email
 
 The independent monitor checks the backup once daily at **08:00
 Asia/Jerusalem**, after the backup's 02:00–06:00 flexible start window. It
@@ -311,9 +311,17 @@ does not stop tasks, launch backups, change checkpoints, or rebuild the image.
 - Failed jobs, error logs, failed starts, or retained nonzero task exits
   produce an **error**, with bounded, redacted log excerpts and CloudWatch
   links. A monitor API failure is also reported, then raised.
-- A complete, error-free summary is silent, including zero-upload runs.
+- A complete, error-free summary is silent except on the **1st of each
+  month**, including zero-upload runs.
   A previous day's completion or absence of running tasks is not proof
   that today's backup succeeded.
+
+On the 1st, the same 08:00 Jerusalem check sends a **monthly status email**
+even when the backup is healthy. It includes that day's job results, upload
+count, and log links. This confirms the monitor is working; it does not
+certify every backup from the previous month. Warnings and errors retain
+their severity and send one email, not a second monthly message. No extra
+schedule or Lambda invocation is needed.
 
 Deploy or update the CloudFormation stack from the repository root:
 
@@ -335,7 +343,8 @@ The recipient is a masked deployment parameter, never committed to source.
 
 For read-only verification, invoke the function with `{"dry_run": true}`.
 For an explicitly labelled delivery test, use `{"test_email": true}`.
-Normal scheduled input is `{}`; successful backups never send an email.
+Normal scheduled input is `{}`; successful backups send an email only on the
+1st of the month, using the monitor's `Asia/Jerusalem` date.
 SNS is at-least-once delivery, so duplicate delivery remains possible.
 
 Deployment verification on 2026-11-29 confirmed the SNS subscription and

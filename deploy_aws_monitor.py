@@ -47,7 +47,7 @@ def build_template() -> dict:
     )
     return {
         "AWSTemplateFormatVersion": "2010-09-09",
-        "Description": "Daily backup verification and failure-only email.",
+        "Description": "Daily backup alerts and first-of-month health emails.",
         "Parameters": {
             "RecipientEmail": {
                 "Type": "String", "NoEcho": True,

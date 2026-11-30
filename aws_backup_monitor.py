@@ -292,7 +292,12 @@ def publish_result(
     test_email: bool = False,
 ) -> None:
     label = "TEST" if test_email else result.severity.upper()
-    subject = f"[{label}] OneDrive backup - {checked_at.date().isoformat()}"
+    monthly_status = checked_at.day == 1 and not test_email
+    title = (
+        "OneDrive backup monthly status" if monthly_status
+        else "OneDrive backup"
+    )
+    subject = f"[{label}] {title} - {checked_at.date().isoformat()}"
     sections = [
         f"Backup check: {checked_at.isoformat()}",
         f"Status: {result.severity.upper()}",
@@ -303,6 +308,13 @@ def publish_result(
         sections.insert(
             0, "TEST EMAIL: daily backup monitoring is configured.",
         )
+    elif monthly_status:
+        sections = [
+            "Monthly health check: today's backup status.",
+            "This is not a report of all backups in the previous month.",
+            "",
+            *sections,
+        ]
     if result.log_excerpt:
         sections.extend(["", "Relevant logs (sensitive values redacted):"])
         sections.extend(result.log_excerpt)
@@ -323,6 +335,8 @@ def lambda_handler(event: Mapping[str, object], context: object) -> dict:
     region = os.environ["AWS_REGION"]
     timezone_name = os.environ["MONITOR_TIMEZONE"]
     now = datetime.now(timezone.utc)
+    checked_at = now.astimezone(ZoneInfo(timezone_name))
+    monthly_status = checked_at.day == 1 and not test_email
     config = Config(
         connect_timeout=5, read_timeout=10,
         retries={"mode": "standard", "total_max_attempts": 3},
@@ -350,16 +364,16 @@ def lambda_handler(event: Mapping[str, object], context: object) -> dict:
             )
             publish_result(
                 sns, os.environ["ALERT_TOPIC_ARN"], failure,
-                now.astimezone(ZoneInfo(timezone_name)),
+                checked_at,
             )
         raise
     notification_sent = not dry_run and (
-        result.severity != "ok" or test_email
+        result.severity != "ok" or test_email or monthly_status
     )
     if notification_sent:
         publish_result(
             sns, os.environ["ALERT_TOPIC_ARN"], result,
-            now.astimezone(ZoneInfo(timezone_name)), test_email,
+            checked_at, test_email,
         )
     LOGGER.info(
         "Backup check result: %s",
@@ -369,9 +383,10 @@ def lambda_handler(event: Mapping[str, object], context: object) -> dict:
             "files_uploaded": result.files_uploaded,
             "notification_sent": notification_sent,
             "dry_run": dry_run,
+            "monthly_status": monthly_status,
         }),
     )
     return {
         **asdict(result), "notification_sent": notification_sent,
-        "dry_run": dry_run,
+        "dry_run": dry_run, "monthly_status": monthly_status,
     }

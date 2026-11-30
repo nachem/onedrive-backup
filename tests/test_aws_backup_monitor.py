@@ -1,6 +1,6 @@
 """Offline coverage for daily backup alerts and log redaction."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -219,6 +219,9 @@ def handler_session(monkeypatch):
         monkeypatch.setenv(key, value)
     session = Mock()
     monkeypatch.setattr(monitor.boto3, "Session", Mock(return_value=session))
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW
+    monkeypatch.setattr(monitor, "datetime", clock)
     return session
 
 
@@ -234,26 +237,97 @@ def test_handler_is_silent_on_success_but_supports_a_labelled_test_email(
 
     assert not success["notification_sent"]
     handler_session.client.return_value.publish.assert_not_called()
+    monitor.datetime.now.return_value = NOW.replace(month=12, day=1)
     test = monitor.lambda_handler({"test_email": True}, None)
     assert test["notification_sent"]
     publish = handler_session.client.return_value.publish.call_args.kwargs
     assert publish["Subject"].startswith("[TEST]")
+    assert "monthly status" not in publish["Subject"]
     assert "TEST EMAIL" in publish["Message"]
 
 
-def test_dry_run_does_not_send_a_real_failure_email(
-    monkeypatch, handler_session,
+@pytest.mark.parametrize("severity, check_time", [
+    ("error", NOW),
+    ("ok", NOW.replace(month=12, day=1)),
+])
+def test_dry_run_never_sends_alerts_or_monthly_status(
+    monkeypatch, handler_session, severity, check_time,
 ):
+    monitor.datetime.now.return_value = check_time
     monkeypatch.setattr(
         monitor, "assess_backup",
-        Mock(return_value=monitor.CheckResult(severity="error")),
+        Mock(return_value=monitor.CheckResult(severity=severity)),
     )
 
     result = monitor.lambda_handler({"dry_run": True}, None)
 
-    assert result["severity"] == "error"
+    assert result["severity"] == severity
     assert not result["notification_sent"]
     handler_session.client.return_value.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("check_time, monthly_status", [
+    (datetime(2026, 12, 1, 6, tzinfo=timezone.utc), True),
+    (datetime(2026, 12, 2, 6, tzinfo=timezone.utc), False),
+    (datetime(2026, 11, 30, 22, 30, tzinfo=timezone.utc), True),
+    (datetime(2026, 12, 1, 22, 30, tzinfo=timezone.utc), False),
+    (datetime(2026, 6, 30, 21, 30, tzinfo=timezone.utc), True),
+    (datetime(2026, 7, 1, 21, 30, tzinfo=timezone.utc), False),
+])
+def test_monthly_success_email_uses_the_local_first_day(
+    monkeypatch, handler_session, check_time, monthly_status,
+):
+    monitor.datetime.now.return_value = check_time
+    monkeypatch.setattr(
+        monitor, "assess_backup",
+        Mock(return_value=monitor.CheckResult(
+            runs_checked=1,
+            details=["2/2 jobs successful, 0 failed, 0 files uploaded."],
+        )),
+    )
+
+    result = monitor.lambda_handler({}, None)
+
+    assert result["severity"] == "ok"
+    assert result["monthly_status"] == monthly_status
+    assert result["notification_sent"] == monthly_status
+    publish = handler_session.client.return_value.publish
+    if monthly_status:
+        publish.assert_called_once()
+        email = publish.call_args.kwargs
+        assert email["Subject"].startswith(
+            "[OK] OneDrive backup monthly status"
+        )
+        assert "0 files uploaded" in email["Message"]
+        assert "today's backup" in email["Message"]
+        assert "previous month" in email["Message"]
+        local_date = check_time.astimezone(
+            ZoneInfo("Asia/Jerusalem")
+        ).date().isoformat()
+        assert local_date in email["Subject"]
+    else:
+        publish.assert_not_called()
+
+
+@pytest.mark.parametrize("severity", ["warning", "error"])
+def test_monthly_status_preserves_failures_and_sends_only_one_email(
+    monkeypatch, handler_session, severity,
+):
+    monitor.datetime.now.return_value = NOW.replace(month=12, day=1)
+    monkeypatch.setattr(
+        monitor, "assess_backup",
+        Mock(return_value=monitor.CheckResult(severity=severity)),
+    )
+
+    result = monitor.lambda_handler({}, None)
+
+    assert result["severity"] == severity
+    assert result["notification_sent"]
+    publish = handler_session.client.return_value.publish
+    publish.assert_called_once()
+    assert publish.call_args.kwargs["Subject"].startswith(
+        f"[{severity.upper()}] OneDrive backup monthly status"
+    )
 
 
 @pytest.mark.parametrize("severity", ["warning", "error"])
