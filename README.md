@@ -52,6 +52,11 @@ for resource discovery, task status, CloudWatch logs, and stuck-job recovery.
 The generic resource names in the setup examples are not necessarily the names
 in the existing deployment.
 
+Backup payloads use **S3 Glacier Instant Retrieval**, not Intelligent-Tiering.
+Avoid unnecessary reads and full metadata scans: even `HeadObject` requests
+incur charges. See the [Glacier access-cost safety rules](aws-deploy.md#glacier-storage-and-access-cost-safety)
+before downloads, restores, or bulk verification.
+
 When using AWS, credentials can be provided via IAM roles, environment variables,
 or the optional `credentials.yaml` file.
 

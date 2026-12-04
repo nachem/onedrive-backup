@@ -8,7 +8,8 @@ This guide provides complete, step-by-step infrastructure-as-code instructions t
 
 - **Compute:** AWS ECS Fargate Spot (70–90% discount compared to On-Demand)
 - **Scheduling:** EventBridge Scheduler with a 4-hour flexible window to maximize Spot availability
-- **Storage:** Amazon S3 with Intelligent-Tiering for automated cost savings
+- **Storage:** Amazon S3 Glacier Instant Retrieval (`GLACIER_IR`) for backup
+  payloads; request and data retrieval charges apply
 - **Networking:** AWS VPC (Public Subnets) with same-region data transfer optimization
 
 ---
@@ -47,6 +48,46 @@ The schedule allows a 240-minute flexible **start** window, so a 02:00 schedule
 can start later. This is not a task execution timeout or an overlap lock:
 another day's task can start while an earlier task is still running.
 Scheduler retries are disabled; the target has an SQS dead-letter queue.
+
+### Glacier storage and access-cost safety
+
+Verified on 2026-12-04: backup uploads explicitly select **S3 Glacier Instant
+Retrieval (`GLACIER_IR`)**, not S3 Intelligent-Tiering. The existing
+`bernoulli-backup` bucket also has an enabled `MoveToGlacierIR` lifecycle rule
+with a zero-day transition and no prefix filter. Do not assume that every
+object has the same storage class; small control/checkpoint objects can
+remain in Standard.
+
+Glacier Instant Retrieval permits immediate reads without a restore request.
+That does **not** make reads free. AWS bills request counts separately from
+retrieved bytes. A `HeadObject` call reads metadata without downloading the
+object body, but still incurs a request charge at the object's storage-class
+rate. A full metadata scan can therefore cost money even with zero uploads
+and no backup-content downloads.
+
+- Use CloudWatch summaries, saved incremental checkpoints, and source delta
+  queries for routine checks. Limit S3 metadata requests to the objects needed
+  for the investigation; do not scan every backup object by default.
+- Obtain approval and estimate request/retrieval costs before full
+  verification scans, bulk `HeadObject` operations, backup-content downloads,
+  recursive `aws s3 sync` or `cp`, checksum verification that reads content,
+  server-side copies, or restores. Read-only operations are not necessarily
+  free.
+- A backup dry run can still issue one `HeadObject` per queued file: the
+  duplicate check occurs before the worker's dry-run branch. Do not use a
+  full dry run as a cost-free diagnostic.
+- Preserve delta checkpoints and durable failed-file retries. An expired
+  checkpoint can require a recovery scan, but overlapping jobs and repeated
+  scans after a single failed file are avoidable. Do not delete checkpoints
+  or skip to an arbitrary current token to avoid request costs.
+- Keep operational metadata readily accessible. Review the broad lifecycle
+  rule before changing it; do not bulk-copy existing objects or change their
+  storage class as a troubleshooting shortcut.
+
+In Cost Explorer, distinguish `Requests-GIR-Tier2` / `HeadObject` request fees
+from `Retrieval-GIR` byte-retrieval fees. Same-region networking does not waive
+either charge. See [S3 pricing](https://aws.amazon.com/s3/pricing/) and
+[HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
 
 ### Inspect running tasks and their logs
 
@@ -496,10 +537,13 @@ aws scheduler create-schedule --name "OneDriveDailyBackup" \
 
 | Component         | Usage Detail                                 | Estimated Monthly Cost |
 | ----------------- | -------------------------------------------- | ---------------------- |
-| S3 Storage        | 2 TB in Intelligent-Tiering (Archive Access) | ~$8.00 - $10.00        |
+| S3 Storage        | 2 TB in Glacier Instant Retrieval           | ~$8.00 - $10.00        |
 | Compute (Fargate) | ~1hr Daily Run (0.25 vCPU / 0.5 GB RAM)      | ~$0.11                 |
 | Data Transfer     | ECS Task to S3 (Same Region)                 | $0.00 (FREE)           |
 | **Total**         |                                              | **~$10.11 / Month**    |
+
+These estimates exclude S3 request and data retrieval charges. Full metadata
+scans are not free; see [Glacier access-cost safety](#glacier-storage-and-access-cost-safety).
 
 **The "Same-Region" Rule:**
 
