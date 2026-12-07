@@ -247,9 +247,9 @@ def build_template() -> dict:
                 "Type": "AWS::Scheduler::Schedule",
                 "Properties": {
                     "Name": sub("${AWS::StackName}-daily"),
-                    "Description": "Verify the daily backup at 08:00.",
+                    "Description": "Verify the daily backup at 12:00 Jerusalem time.",
                     "State": "ENABLED",
-                    "ScheduleExpression": "cron(0 8 * * ? *)",
+                    "ScheduleExpression": "cron(0 12 * * ? *)",
                     "ScheduleExpressionTimezone": "Asia/Jerusalem",
                     "FlexibleTimeWindow": {"Mode": "OFF"},
                     "Target": {

@@ -52,6 +52,11 @@ for resource discovery, task status, CloudWatch logs, and stuck-job recovery.
 The generic resource names in the setup examples are not necessarily the names
 in the existing deployment.
 
+The daily monitor sends error/warning emails only for unresolved failures, stuck
+or incomplete runs, or monitor errors. A file error that recovers automatically
+before the run ends does not trigger an alert. Healthy runs are silent except for
+the monthly health email on the 1st of the month at 12:00 Jerusalem time.
+
 Backup payloads use **S3 Glacier Instant Retrieval**, not Intelligent-Tiering.
 Avoid unnecessary reads and full metadata scans: even `HeadObject` requests
 incur charges. See the [Glacier access-cost safety rules](aws-deploy.md#glacier-storage-and-access-cost-safety)

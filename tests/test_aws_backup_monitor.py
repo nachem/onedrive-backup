@@ -126,6 +126,141 @@ def test_logged_error_is_not_hidden_by_a_success_summary():
     assert "token=private" not in "\n".join(result.log_excerpt)
 
 
+def recovered_messages():
+    return [
+        "Starting OneDrive/SharePoint Backup",
+        "2026-11-29 03:00:00 - onedrive_backup - INFO - Starting backup job: all",
+        "2026-11-29 03:01:00 - onedrive_backup - ERROR - "
+        "[Worker 13] Upload failed for photos/image.jpg: Failed to download: HTTP 503",
+        "2026-11-29 03:02:00 - onedrive_backup - INFO - "
+        "Backup job all completed in 120.00 seconds",
+        "2026-11-29 03:02:00 - onedrive_backup - INFO - "
+        "Starting backup job: onedrive_backup",
+        "2026-11-29 03:03:00 - onedrive_backup - INFO - "
+        "[Worker 5] Uploaded: photos/image.jpg",
+        "2026-11-29 03:04:00 - onedrive_backup - INFO - "
+        "Backup job onedrive_backup completed in 120.00 seconds",
+        *summary_messages(uploaded=1, failed=1)[1:],
+        "1 errors occurred:",
+        "Error: Backup completed with errors; see the results above.",
+    ]
+
+
+@pytest.mark.parametrize("monthly_status", [False, True])
+def test_recovered_file_failure_sends_only_the_monthly_health_email(
+    handler_session, monthly_status,
+):
+    check_time = NOW.replace(month=12, day=1) if monthly_status else NOW
+    monitor.datetime.now.return_value = check_time
+    logs, ecs = clients(
+        recovered_messages(),
+        created=int(check_time.replace(hour=5).timestamp() * 1000),
+    )
+    sns = Mock()
+    handler_session.client.side_effect = lambda service, **kwargs: {
+        "logs": logs, "ecs": ecs, "sns": sns,
+    }[service]
+
+    result = monitor.lambda_handler({}, None)
+
+    assert result["severity"] == "ok"
+    assert result["notification_sent"] == monthly_status
+    assert any("recovered" in detail for detail in result["details"])
+    if monthly_status:
+        sns.publish.assert_called_once()
+        assert sns.publish.call_args.kwargs["Subject"].startswith(
+            "[OK] OneDrive backup monthly status"
+        )
+    else:
+        sns.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "no_upload", "different_path", "later_failure", "unknown_error",
+    "incomplete_summary", "unexplained_job_failure", "unexplained_file_error",
+])
+def test_recovery_requires_complete_evidence_for_every_failure(case):
+    messages = recovered_messages()
+    if case == "no_upload":
+        messages = [message for message in messages if "Uploaded:" not in message]
+    elif case == "different_path":
+        messages = [
+            message.replace("Uploaded: photos/image.jpg", "Uploaded: other/image.jpg")
+            for message in messages
+        ]
+    elif case == "later_failure":
+        messages.insert(6, messages[2])
+        messages[-2] = "2 errors occurred:"
+    elif case == "unknown_error":
+        messages.insert(
+            6, "2026-11-29 03:03:00 - onedrive_backup - ERROR - "
+            "Failed to save delta checkpoint",
+        )
+    elif case == "incomplete_summary":
+        messages = [
+            message for message in messages if "Data transferred:" not in message
+        ]
+    elif case == "unexplained_job_failure":
+        messages = [
+            message.replace("Successful: 1", "Successful: 0")
+            .replace("Failed: 1", "Failed: 2")
+            for message in messages
+        ]
+    elif case == "unexplained_file_error":
+        messages[-2] = "2 errors occurred:"
+    logs, ecs = clients(messages)
+
+    assert assess(logs, ecs).severity == "error"
+
+
+def test_recovered_file_does_not_hide_a_still_active_task():
+    logs, ecs = clients(recovered_messages(), active=True)
+
+    assert assess(logs, ecs).severity != "ok"
+
+
+def test_another_tasks_upload_cannot_clear_a_file_failure():
+    messages = recovered_messages()
+    upload = next(message for message in messages if "Uploaded:" in message)
+    logs, ecs = clients([
+        message for message in messages if message != upload
+    ])
+    other_stream = STREAM.replace("test-task", "other-task")
+    pages = logs.get_paginator.return_value.paginate.return_value
+    pages[0]["events"].extend(
+        {"logStreamName": other_stream, "message": message}
+        for message in [upload, *summary_messages(uploaded=1)]
+    )
+    logs.describe_log_streams.side_effect = lambda **kwargs: {
+        "logStreams": [{
+            "logStreamName": kwargs["logStreamNamePrefix"],
+            "creationTime": CREATED,
+        }],
+    }
+
+    assert assess(logs, ecs).severity == "error"
+
+
+@pytest.mark.parametrize("exit_code, reason, severity", [
+    (1, "Essential container in task exited", "ok"),
+    (137, "OutOfMemoryError", "error"),
+])
+def test_only_the_recovered_file_reporting_exit_is_suppressed(
+    exit_code, reason, severity,
+):
+    logs, ecs = clients(recovered_messages(), stopped_task={
+        "taskArn": "arn:task/test-task", "lastStatus": "STOPPED",
+        "createdAt": NOW.replace(hour=5),
+        "stopCode": "EssentialContainerExited",
+        "containers": [{
+            "name": "bernoulli-backup-container", "exitCode": exit_code,
+        }],
+        "stoppedReason": reason,
+    })
+
+    assert assess(logs, ecs).severity == severity
+
+
 def test_nonzero_task_exit_is_not_hidden_by_success_logs():
     logs, ecs = clients(summary_messages(), stopped_task={
         "taskArn": "arn:task/test-task", "lastStatus": "STOPPED",

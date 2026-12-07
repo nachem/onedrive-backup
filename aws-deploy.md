@@ -343,26 +343,47 @@ resolution.
 
 ### Daily alerts and monthly health email
 
-The independent monitor checks the backup once daily at **08:00
+The independent monitor checks the backup once daily at **12:00
 Asia/Jerusalem**, after the backup's 02:00–06:00 flexible start window. It
 does not stop tasks, launch backups, change checkpoints, or rebuild the image.
 
 - No run logged today, an incomplete final summary, or a still-active task
   produces a **warning**.
-- Failed jobs, error logs, failed starts, or retained nonzero task exits
-  produce an **error**, with bounded, redacted log excerpts and CloudWatch
-  links. A monitor API failure is also reported, then raised.
-- A complete, error-free summary is silent except on the **1st of each
-  month**, including zero-upload runs.
+- Unresolved failed jobs or file errors, failed starts, and unexplained
+  nonzero task exits produce an **error**, with bounded, redacted log excerpts
+  and CloudWatch links. A monitor API failure is also reported, then raised.
+- A complete successful summary, or a complete run whose file errors all
+  recovered through later successful uploads, is silent except on the
+  **1st of each month**, including zero-upload runs.
   A previous day's completion or absence of running tasks is not proof
   that today's backup succeeded.
 
-On the 1st, the same 08:00 Jerusalem check sends a **monthly status email**
-even when the backup is healthy. It includes that day's job results, upload
-count, and log links. This confirms the monitor is working; it does not
-certify every backup from the previous month. Warnings and errors retain
-their severity and send one email, not a second monthly message. No extra
-schedule or Lambda invocation is needed.
+Recovery must be proven for every failed file by a later successful upload
+of its exact path **in the same ECS task**. The deployed overlapping jobs
+share the same S3 destination and prefix; this is required for cross-job
+recovery matching. Recheck that invariant before changing their destinations.
+The monitor also requires complete job boundaries, a final summary, and a
+matching CLI file-error count. A success before a failure, a different path,
+another task's upload, a still-active task, or an unrelated error cannot clear
+the alert. The CLI's normal exit code 1 can be ignored only when those checks
+prove that its stale file-error report is the sole remaining failure.
+Missing logs and incomplete summaries never count as successful recovery.
+
+The monitor does not add retries or change the backup schedule. File downloads
+allow **5 total attempts** for HTTP 429 (four retries), respecting `Retry-After`
+or exponential backoff. Delta enumeration allows five retries after its first
+HTTP 429 response. HTTP 503 has no immediate download retry. Overlapping jobs
+can retry the file later in the same task. Unresolved files remain in their
+checkpoint for subsequent daily runs until they succeed or source deletion
+is confirmed; there is no fixed daily-run retry limit. The YAML
+`retry_attempts: 3` setting is not used by these download loops.
+
+On the 1st, the same 12:00 Jerusalem check sends a **monthly status email**
+even when the backup is healthy or its file failures all recovered. It includes
+that day's results, upload count, recovery evidence, and log links. This confirms
+the monitor is working; it does not certify every backup from the previous month.
+Warnings and errors retain their severity and send one email, not a second
+monthly message. No extra schedule or Lambda invocation is needed.
 
 Deploy or update the CloudFormation stack from the repository root:
 
@@ -385,7 +406,8 @@ The recipient is a masked deployment parameter, never committed to source.
 For read-only verification, invoke the function with `{"dry_run": true}`.
 For an explicitly labelled delivery test, use `{"test_email": true}`.
 Normal scheduled input is `{}`; successful backups send an email only on the
-1st of the month, using the monitor's `Asia/Jerusalem` date.
+1st of the month, using the monitor's `Asia/Jerusalem` date. A delivery test
+sends a labelled email only when explicitly requested.
 SNS is at-least-once delivery, so duplicate delivery remains possible.
 
 Deployment verification on 2026-11-29 confirmed the SNS subscription and

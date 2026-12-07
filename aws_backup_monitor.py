@@ -20,6 +20,7 @@ LOGGER.setLevel(logging.INFO)
 IMPORTANT_EVENTS = (
     '?"Starting OneDrive/SharePoint Backup" ?"Summary:" ?"Total jobs:" '
     '?"Successful:" ?"Failed:" ?"Files uploaded:" ?"Data transferred:" '
+    '?"Starting backup job:" ?"Backup job" ?"Uploaded:" ?"errors occurred:" '
     '?ERROR ?CRITICAL ?Traceback ?"Error:"'
 )
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -117,6 +118,82 @@ def parse_summary(messages: List[str]) -> Optional[BackupSummary]:
     )
 
 
+def recovered_file_errors(messages: List[str], summary: BackupSummary) -> int:
+    """Reconcile file errors across the deployed same-destination jobs."""
+    started = set()
+    completed = set()
+    failed_jobs = set()
+    failed_files = set()
+    pending = set()
+    current_job = None
+    failure_count = 0
+    reported_count = None
+    for message in messages:
+        message = ANSI_ESCAPE.sub("", message)
+        start = re.search(r" - INFO - Starting backup job: (.+)$", message)
+        end = re.search(
+            r" - INFO - Backup job (.+) completed in [\d.]+ seconds$", message,
+        )
+        upload = re.search(
+            r" - INFO - .*?\[Worker \d+\] Uploaded: (.+)$", message,
+        )
+        count = re.search(r"\b(\d+) errors occurred:\s*$", message)
+        if start:
+            if current_job is not None or start[1] in started:
+                return 0
+            current_job = start[1]
+            started.add(current_job)
+        elif end:
+            if end[1] != current_job:
+                return 0
+            completed.add(current_job)
+            current_job = None
+        elif upload:
+            if current_job is None:
+                return 0
+            pending.discard(upload[1])
+        elif count:
+            reported_count = int(count[1])
+        elif ERROR_MESSAGE.search(message):
+            if re.search(
+                r"^\W*Error: Backup completed with errors; "
+                r"see the results above\.\s*$", message,
+            ):
+                continue
+            failure = re.search(
+                r" - ERROR - (?:\[Worker \d+\] Upload failed for (.+?): "
+                r"|\[Worker \d+\] No download URL for (.+)$"
+                r"|Failed to refresh pending file (.+?): )", message,
+            )
+            rate_limit = re.search(
+                r" - ERROR - .*?Rate limit exceeded after \d+ retries for (.+)$",
+                message,
+            )
+            if current_job is None:
+                return 0
+            if failure:
+                path = next(value for value in failure.groups() if value is not None)
+                failure_count += 1
+            elif rate_limit:
+                path = rate_limit[1]
+            else:
+                return 0
+            pending.add(path)
+            failed_files.add(path)
+            failed_jobs.add(current_job)
+    if (
+        not failure_count or pending or current_job is not None
+        or started != completed or len(started) != summary.total
+        or summary.failed > len(failed_jobs)
+        or (
+            reported_count != failure_count
+            and not (reported_count is None and summary.failed == 0)
+        )
+    ):
+        return 0
+    return len(failed_files)
+
+
 def log_link(region: str, log_group: str, stream: str = "") -> str:
     def encode(value: str) -> str:
         return quote(quote(value, safe=""), safe="").replace("%", "$")
@@ -170,7 +247,7 @@ def assess_backup(
     result = CheckResult()
     tasks = collect_tasks(ecs, cluster, family)
     active_ids = set()
-    failed_ids = set()
+    failed_tasks = {}
     for task in tasks:
         task_id = task["taskArn"].rsplit("/", 1)[-1]
         if task["lastStatus"] != "STOPPED":
@@ -190,13 +267,7 @@ def assess_backup(
             if any(code != 0 for code in exits) or task.get("stopCode") in (
                 "TaskFailedToStart", "SpotInterruption", "TerminationNotice",
             ):
-                failed_ids.add(task_id)
-                result.issue(
-                    "error",
-                    f"Task {task_id} failed: "
-                    f"{task.get('stoppedReason', 'nonzero container exit')} "
-                    f"(exit codes: {exits}).",
-                )
+                failed_tasks[task_id] = (task, exits)
 
     runs: dict[str, List[str]] = {}
     paginator = logs.get_paginator("filter_log_events")
@@ -233,9 +304,28 @@ def assess_backup(
             if ERROR_MESSAGE.search(ANSI_ESCAPE.sub("", message))
         ]
         summary = parse_summary(messages) if created_today else None
+        recovered = (
+            recovered_file_errors(messages, summary)
+            if summary and task_id not in active_ids else 0
+        )
+        if recovered:
+            errors = []
+            result.details.append(
+                f"Task {task_id}: all {recovered} file failures recovered "
+                "by successful uploads later in the same run."
+            )
+            if task_id in failed_tasks:
+                task, exits = failed_tasks[task_id]
+                # Only the CLI's stale file-error exit is explained by recovery.
+                if (
+                    exits == [1]
+                    and task.get("stopCode") in (None, "EssentialContainerExited")
+                    and task.get("stoppedReason") == "Essential container in task exited"
+                ):
+                    del failed_tasks[task_id]
+        failed_summary = bool(summary and summary.failed and not recovered)
         run_error = (
-            bool(errors) or bool(summary and summary.failed)
-            or task_id in failed_ids
+            bool(errors) or failed_summary or task_id in failed_tasks
         )
         if errors:
             result.issue("error", f"Task {task_id} logged backup errors.")
@@ -253,7 +343,7 @@ def assess_backup(
                     f"jobs successful, {summary.failed} failed, "
                     f"{summary.uploaded} files uploaded."
                 )
-                if summary.failed or summary.total == 0:
+                if failed_summary or summary.total == 0:
                     result.issue(
                         "error",
                         f"Task {task_id} did not complete all backup jobs.",
@@ -274,6 +364,14 @@ def assess_backup(
                 if entry not in result.log_excerpt:
                     result.log_excerpt.append(entry)
         result.log_links.append(log_link(region, log_group, stream))
+
+    for task_id, (task, exits) in failed_tasks.items():
+        result.issue(
+            "error",
+            f"Task {task_id} failed: "
+            f"{task.get('stoppedReason', 'nonzero container exit')} "
+            f"(exit codes: {exits}).",
+        )
 
     if result.runs_checked == 0:
         result.issue(
